@@ -1,0 +1,456 @@
+#pragma kernel CSNaive
+#pragma kernel CSTiled
+#pragma kernel CSHashBoids
+#pragma kernel CSBitonicSort
+#pragma kernel CSClearCells
+#pragma kernel CSBuildCellRanges
+#pragma kernel CSSpatialGrid
+
+#define GROUP_SIZE 256u
+#define GRID_DIM 32u
+#define TOTAL_CELLS 32768u
+
+struct Boid
+{
+    float3 position;
+    float pad0;
+    float3 velocity;
+    float pad1;
+};
+
+struct GridEntry
+{
+    uint cellHash;
+    uint boidIndex;
+};
+
+StructuredBuffer<Boid> _BoidsIn;
+RWStructuredBuffer<Boid> _BoidsOut;
+
+RWStructuredBuffer<GridEntry> _GridEntries;
+RWStructuredBuffer<uint> _CellStart;
+RWStructuredBuffer<uint> _CellEnd;
+
+uint _BoidCount;
+uint _PaddedCount;
+uint _BlockSize;
+uint _SubBlockSize;
+uint _IsGroundMode; // 0 = Aerial 3D Flock, 1 = Ground Terrain Herd
+
+float _DeltaTime;
+float _PerceptionRadius;
+float _CellSize;
+float _SeparationWeight;
+float _AlignmentWeight;
+float _CohesionWeight;
+float _MaxSpeed;
+float _BoundsRadius;
+
+// Cursor interaction
+float3 _RayOrigin;
+float3 _RayDir;
+float3 _GroundTargetPos;
+float _TargetStrength;
+
+groupshared Boid sharedTile[GROUP_SIZE];
+
+Boid EmptyBoid()
+{
+    Boid b;
+    b.position = float3(0.0, 0.0, 0.0);
+    b.pad0 = 0.0;
+    b.velocity = float3(0.0, 0.0, 0.0);
+    b.pad1 = 0.0;
+    return b;
+}
+
+// Analytical rolling-hills heightfield (matches C# terrain mesh 1:1)
+float GetTerrainHeight(float x, float z)
+{
+    return -8.0 + 2.5 * sin(0.12 * x) * cos(0.12 * z) + 1.2 * sin(0.25 * x + 0.18 * z);
+}
+
+// Surface normal via central finite differences in registers
+float3 GetTerrainNormal(float x, float z)
+{
+    float eps = 0.25;
+    float hL = GetTerrainHeight(x - eps, z);
+    float hR = GetTerrainHeight(x + eps, z);
+    float hD = GetTerrainHeight(x, z - eps);
+    float hU = GetTerrainHeight(x, z + eps);
+    return normalize(float3(hL - hR, 2.0 * eps, hD - hU));
+}
+
+uint GetCellHash(float3 pos)
+{
+    float gridOrigin = -16.0 * _CellSize;
+    int3 coord = int3(floor((pos - gridOrigin) / _CellSize));
+    coord = clamp(coord, int3(0, 0, 0), int3(31, 31, 31));
+    return (uint)coord.x + (uint)coord.y * GRID_DIM + (uint)coord.z * (GRID_DIM * GRID_DIM);
+}
+
+Boid IntegrateBoid(Boid self, float3 sep, float3 ali, float3 coh, uint neighbors)
+{
+    float3 accel = float3(0.0, 0.0, 0.0);
+
+    if (neighbors > 0u)
+    {
+        ali = (ali / (float)neighbors) - self.velocity;
+        coh = (coh / (float)neighbors) - self.position;
+        accel += sep * _SeparationWeight + ali * _AlignmentWeight + coh * _CohesionWeight;
+    }
+
+    if (_IsGroundMode == 0u)
+    {
+        // ==========================================
+        // MODE A: 3D AERIAL FLOCKING
+        // ==========================================
+        float distFromCenter = length(self.position);
+        if (distFromCenter > _BoundsRadius)
+        {
+            float3 toCenter = -self.position / distFromCenter;
+            accel += toCenter * (distFromCenter - _BoundsRadius) * 2.5;
+        }
+
+        if (abs(_TargetStrength) > 0.01)
+        {
+            float3 toBoid = self.position - _RayOrigin;
+            float proj = max(0.0, dot(toBoid, _RayDir));
+            float3 closestPoint = _RayOrigin + _RayDir * proj;
+
+            float3 toRay = closestPoint - self.position;
+            float distToRay = length(toRay);
+
+            if (distToRay > 0.1 && distToRay < 14.0)
+            {
+                float falloff = 1.0 - (distToRay / 14.0);
+                accel += (toRay / distToRay) * _TargetStrength * (0.4 + 0.6 * falloff);
+            }
+        }
+
+        self.velocity += accel * _DeltaTime;
+        float speed = length(self.velocity);
+        if (speed > _MaxSpeed)
+        {
+            self.velocity = (self.velocity / speed) * _MaxSpeed;
+        }
+        else if (speed < 1.5 && speed > 0.001)
+        {
+            self.velocity = (self.velocity / speed) * 1.5;
+        }
+
+        self.position += self.velocity * _DeltaTime;
+    }
+    else
+    {
+        // ==========================================
+        // MODE B: GROUND TERRAIN HERDING
+        // ==========================================
+        float3 normal = GetTerrainNormal(self.position.x, self.position.z);
+        float groundY = GetTerrainHeight(self.position.x, self.position.z) + 0.25;
+
+        // Project flocking steering onto terrain tangent plane
+        accel -= normal * dot(accel, normal);
+
+        // Slope physics: accelerate downhill, resist uphill
+        accel += float3(normal.x, 0.0, normal.z) * 5.0;
+
+        // Circular XZ containment boundary
+        float distXZ = length(self.position.xz);
+        if (distXZ > _BoundsRadius)
+        {
+            float2 toCenterXZ = -self.position.xz / distXZ;
+            accel.x += toCenterXZ.x * (distXZ - _BoundsRadius) * 3.0;
+            accel.z += toCenterXZ.y * (distXZ - _BoundsRadius) * 3.0;
+        }
+
+        // Ground cursor herding (repel = sheepdog, attract = feed beacon)
+        if (abs(_TargetStrength) > 0.01)
+        {
+            float3 toTarget = _GroundTargetPos - self.position;
+            toTarget.y = 0.0;
+            float distToTarget = length(toTarget);
+            if (distToTarget > 0.1 && distToTarget < 14.0)
+            {
+                float falloff = 1.0 - (distToTarget / 14.0);
+                accel += (toTarget / distToTarget) * _TargetStrength * (0.4 + 0.6 * falloff);
+            }
+        }
+
+        // Apply downward gravity while diving from sky to ground
+        bool airborne = (self.position.y > groundY + 0.08);
+        if (airborne)
+        {
+            accel.y -= 32.0;
+        }
+
+        self.velocity += accel * _DeltaTime;
+        float speed = length(self.velocity);
+        float groundMaxSpeed = _MaxSpeed * 0.85;
+        if (speed > groundMaxSpeed && !airborne)
+        {
+            self.velocity = (self.velocity / speed) * groundMaxSpeed;
+        }
+        else if (speed < 1.2 && speed > 0.001)
+        {
+            self.velocity = (self.velocity / speed) * 1.2;
+        }
+
+        self.position += self.velocity * _DeltaTime;
+
+        // Clamp to terrain surface and align velocity to slope
+        float newGroundY = GetTerrainHeight(self.position.x, self.position.z) + 0.25;
+        if (self.position.y <= newGroundY)
+        {
+            self.position.y = newGroundY;
+            float3 newNormal = GetTerrainNormal(self.position.x, self.position.z);
+            self.velocity -= newNormal * dot(self.velocity, newNormal);
+        }
+    }
+
+    return self;
+}
+
+// =========================================================
+// TIER 1: Naive O(N^2)
+// =========================================================
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSNaive(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _BoidCount) return;
+
+    Boid self = _BoidsIn[idx];
+    float3 sep = float3(0.0, 0.0, 0.0);
+    float3 ali = float3(0.0, 0.0, 0.0);
+    float3 coh = float3(0.0, 0.0, 0.0);
+    uint neighbors = 0u;
+    float radSq = _PerceptionRadius * _PerceptionRadius;
+
+    for (uint j = 0u; j < _BoidCount; j++)
+    {
+        if (j == idx) continue;
+        Boid other = _BoidsIn[j];
+        float3 diff = self.position - other.position;
+        float distSq = dot(diff, diff);
+
+        if (distSq > 0.0001 && distSq < radSq)
+        {
+            sep += diff / distSq;
+            ali += other.velocity;
+            coh += other.position;
+            neighbors++;
+        }
+    }
+
+    _BoidsOut[idx] = IntegrateBoid(self, sep, ali, coh, neighbors);
+}
+
+// =========================================================
+// TIER 2: Shared-Memory Tiled O(N^2)
+// =========================================================
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSTiled(uint3 id : SV_DispatchThreadID, uint groupThreadId : SV_GroupThreadID)
+{
+    uint idx = id.x;
+    Boid self = EmptyBoid();
+    if (idx < _BoidCount)
+    {
+        self = _BoidsIn[idx];
+    }
+
+    float3 sep = float3(0.0, 0.0, 0.0);
+    float3 ali = float3(0.0, 0.0, 0.0);
+    float3 coh = float3(0.0, 0.0, 0.0);
+    uint neighbors = 0u;
+    float radSq = _PerceptionRadius * _PerceptionRadius;
+
+    for (uint tileStart = 0u; tileStart < _BoidCount; tileStart += GROUP_SIZE)
+    {
+        uint loadIdx = tileStart + groupThreadId.x;
+        if (loadIdx < _BoidCount)
+        {
+            sharedTile[groupThreadId.x] = _BoidsIn[loadIdx];
+        }
+        else
+        {
+            sharedTile[groupThreadId.x] = EmptyBoid();
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if (idx < _BoidCount)
+        {
+            uint tileEnd = min(GROUP_SIZE, _BoidCount - tileStart);
+            for (uint j = 0u; j < tileEnd; j++)
+            {
+                if (tileStart + j == idx) continue;
+                Boid other = sharedTile[j];
+                float3 diff = self.position - other.position;
+                float distSq = dot(diff, diff);
+
+                if (distSq > 0.0001 && distSq < radSq)
+                {
+                    sep += diff / distSq;
+                    ali += other.velocity;
+                    coh += other.position;
+                    neighbors++;
+                }
+            }
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (idx >= _BoidCount) return;
+    _BoidsOut[idx] = IntegrateBoid(self, sep, ali, coh, neighbors);
+}
+
+// =========================================================
+// TIER 3: Spatial Hashing Grid O(N) + Bitonic Sort
+// =========================================================
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSHashBoids(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _PaddedCount) return;
+
+    GridEntry entry;
+    entry.boidIndex = idx;
+    if (idx < _BoidCount)
+    {
+        entry.cellHash = GetCellHash(_BoidsIn[idx].position);
+    }
+    else
+    {
+        entry.cellHash = 0xFFFFFFFFu;
+    }
+    _GridEntries[idx] = entry;
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSBitonicSort(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    uint partner = idx ^ _SubBlockSize;
+
+    if (partner > idx && partner < _PaddedCount)
+    {
+        GridEntry a = _GridEntries[idx];
+        GridEntry b = _GridEntries[partner];
+
+        bool ascending = ((idx & _BlockSize) == 0u);
+        bool swapNeeded = false;
+        if (ascending)
+        {
+            swapNeeded = (a.cellHash > b.cellHash);
+        }
+        else
+        {
+            swapNeeded = (a.cellHash < b.cellHash);
+        }
+
+        if (swapNeeded)
+        {
+            _GridEntries[idx] = b;
+            _GridEntries[partner] = a;
+        }
+    }
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSClearCells(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= TOTAL_CELLS) return;
+    _CellStart[idx] = 0xFFFFFFFFu;
+    _CellEnd[idx] = 0u;
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSBuildCellRanges(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _BoidCount) return;
+
+    uint cell = _GridEntries[idx].cellHash;
+
+    if (idx == 0u)
+    {
+        _CellStart[cell] = 0u;
+    }
+    else if (cell != _GridEntries[idx - 1u].cellHash)
+    {
+        _CellStart[cell] = idx;
+    }
+
+    if (idx == _BoidCount - 1u)
+    {
+        _CellEnd[cell] = idx + 1u;
+    }
+    else if (cell != _GridEntries[idx + 1u].cellHash)
+    {
+        _CellEnd[cell] = idx + 1u;
+    }
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSSpatialGrid(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _BoidCount) return;
+
+    Boid self = _BoidsIn[idx];
+    float3 sep = float3(0.0, 0.0, 0.0);
+    float3 ali = float3(0.0, 0.0, 0.0);
+    float3 coh = float3(0.0, 0.0, 0.0);
+    uint neighbors = 0u;
+    float radSq = _PerceptionRadius * _PerceptionRadius;
+
+    float gridOrigin = -16.0 * _CellSize;
+    int3 baseCell = int3(floor((self.position - gridOrigin) / _CellSize));
+    baseCell = clamp(baseCell, int3(0, 0, 0), int3(31, 31, 31));
+
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        int cz = baseCell.z + dz;
+        if (cz < 0 || cz >= 32) continue;
+
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            int cy = baseCell.y + dy;
+            if (cy < 0 || cy >= 32) continue;
+
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                int cx = baseCell.x + dx;
+                if (cx < 0 || cx >= 32) continue;
+
+                uint cellHash = (uint)cx + (uint)cy * GRID_DIM + (uint)cz * (GRID_DIM * GRID_DIM);
+                uint start = _CellStart[cellHash];
+                if (start == 0xFFFFFFFFu) continue;
+
+                uint end = _CellEnd[cellHash];
+                for (uint g = start; g < end; g++)
+                {
+                    uint otherIdx = _GridEntries[g].boidIndex;
+                    if (otherIdx == idx) continue;
+
+                    Boid other = _BoidsIn[otherIdx];
+                    float3 diff = self.position - other.position;
+                    float distSq = dot(diff, diff);
+
+                    if (distSq > 0.0001 && distSq < radSq)
+                    {
+                        sep += diff / distSq;
+                        ali += other.velocity;
+                        coh += other.position;
+                        neighbors++;
+                    }
+                }
+            }
+        }
+    }
+
+    _BoidsOut[idx] = IntegrateBoid(self, sep, ali, coh, neighbors);
+}
