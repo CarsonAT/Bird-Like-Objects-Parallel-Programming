@@ -11,6 +11,12 @@ A real-time Unity & HLSL Compute Shader flocking simulation benchmarking five pa
 
 All GPU tiers render directly from VRAM using `Graphics.RenderMeshIndirect` with zero per-frame CPU readbacks and register-evaluated analytical terrain physics.
 
+# Running the release build
+1. Download the latest Windows build from [**Releases**](https://github.com/CarsonAT/Bird-Like-Objects-Parallel-Programming/releases/latest) (`BoidsParallelSim-v1.0.0-Win64.zip`).
+2. Extract the entire `.zip` folder (keep `BoidsParallelSim.exe` alongside `BoidsParallelSim_Data/` and the `.dll` files).
+3. Double-click **`BoidsParallelSim.exe`**.
+   > **Note:** Because the executable is unsigned, Windows Defender SmartScreen may show a warning on first launch—click **More info → Run anyway**.
+
 ---
 
 ## Interactive Controls (Release Build & Editor)
