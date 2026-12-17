@@ -1,5 +1,9 @@
 #pragma kernel CSNaive
 #pragma kernel CSTiled
+#pragma kernel CSTiled_32
+#pragma kernel CSTiled_64
+#pragma kernel CSTiled_128
+#pragma kernel CSTiled_512
 #pragma kernel CSHashBoids
 #pragma kernel CSBitonicSort
 #pragma kernel CSClearCells
@@ -51,8 +55,6 @@ float3 _RayOrigin;
 float3 _RayDir;
 float3 _GroundTargetPos;
 float _TargetStrength;
-
-groupshared Boid sharedTile[GROUP_SIZE];
 
 Boid EmptyBoid()
 {
@@ -247,64 +249,65 @@ void CSNaive(uint3 id : SV_DispatchThreadID)
 }
 
 // =========================================================
-// TIER 2: Shared-Memory Tiled O(N^2)
+// TIER 2: Shared-Memory Tiled O(N^2) — Variable Thread Group Sizes
 // =========================================================
-[numthreads(GROUP_SIZE, 1, 1)]
-void CSTiled(uint3 id : SV_DispatchThreadID, uint groupThreadId : SV_GroupThreadID)
-{
-    uint idx = id.x;
-    Boid self = EmptyBoid();
-    if (idx < _BoidCount)
-    {
-        self = _BoidsIn[idx];
-    }
-
-    float3 sep = float3(0.0, 0.0, 0.0);
-    float3 ali = float3(0.0, 0.0, 0.0);
-    float3 coh = float3(0.0, 0.0, 0.0);
-    uint neighbors = 0u;
-    float radSq = _PerceptionRadius * _PerceptionRadius;
-
-    for (uint tileStart = 0u; tileStart < _BoidCount; tileStart += GROUP_SIZE)
-    {
-        uint loadIdx = tileStart + groupThreadId.x;
-        if (loadIdx < _BoidCount)
-        {
-            sharedTile[groupThreadId.x] = _BoidsIn[loadIdx];
-        }
-        else
-        {
-            sharedTile[groupThreadId.x] = EmptyBoid();
-        }
-
-        GroupMemoryBarrierWithGroupSync();
-
-        if (idx < _BoidCount)
-        {
-            uint tileEnd = min(GROUP_SIZE, _BoidCount - tileStart);
-            for (uint j = 0u; j < tileEnd; j++)
-            {
-                if (tileStart + j == idx) continue;
-                Boid other = sharedTile[j];
-                float3 diff = self.position - other.position;
-                float distSq = dot(diff, diff);
-
-                if (distSq > 0.0001 && distSq < radSq)
-                {
-                    sep += diff / distSq;
-                    ali += other.velocity;
-                    coh += other.position;
-                    neighbors++;
-                }
-            }
-        }
-
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (idx >= _BoidCount) return;
-    _BoidsOut[idx] = IntegrateBoid(self, sep, ali, coh, neighbors);
+#define DEFINE_TILED_KERNEL(KERNEL_NAME, GSIZE) \
+groupshared Boid sharedTile_##GSIZE[GSIZE]; \
+[numthreads(GSIZE, 1, 1)] \
+void KERNEL_NAME(uint3 id : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID) \
+{ \
+    uint idx = id.x; \
+    Boid self = EmptyBoid(); \
+    if (idx < _BoidCount) \
+    { \
+        self = _BoidsIn[idx]; \
+    } \
+    float3 sep = float3(0.0, 0.0, 0.0); \
+    float3 ali = float3(0.0, 0.0, 0.0); \
+    float3 coh = float3(0.0, 0.0, 0.0); \
+    uint neighbors = 0u; \
+    float radSq = _PerceptionRadius * _PerceptionRadius; \
+    for (uint tileStart = 0u; tileStart < _BoidCount; tileStart += (uint)GSIZE) \
+    { \
+        uint loadIdx = tileStart + groupThreadId.x; \
+        if (loadIdx < _BoidCount) \
+        { \
+            sharedTile_##GSIZE[groupThreadId.x] = _BoidsIn[loadIdx]; \
+        } \
+        else \
+        { \
+            sharedTile_##GSIZE[groupThreadId.x] = EmptyBoid(); \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+        if (idx < _BoidCount) \
+        { \
+            uint tileEnd = min((uint)GSIZE, _BoidCount - tileStart); \
+            for (uint j = 0u; j < tileEnd; j++) \
+            { \
+                if (tileStart + j == idx) continue; \
+                Boid other = sharedTile_##GSIZE[j]; \
+                float3 diff = self.position - other.position; \
+                float distSq = dot(diff, diff); \
+                if (distSq > 0.0001 && distSq < radSq) \
+                { \
+                    sep += diff / distSq; \
+                    ali += other.velocity; \
+                    coh += other.position; \
+                    neighbors++; \
+                } \
+            } \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
+    if (idx >= _BoidCount) return; \
+    _BoidsOut[idx] = IntegrateBoid(self, sep, ali, coh, neighbors); \
 }
+
+DEFINE_TILED_KERNEL(CSTiled_32, 32)
+DEFINE_TILED_KERNEL(CSTiled_64, 64)
+DEFINE_TILED_KERNEL(CSTiled_128, 128)
+DEFINE_TILED_KERNEL(CSTiled, 256)
+DEFINE_TILED_KERNEL(CSTiled_512, 512)
 
 // =========================================================
 // TIER 3: Spatial Hashing Grid O(N) + Bitonic Sort

@@ -1,9 +1,10 @@
 using UnityEngine;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 public class BoidManager : MonoBehaviour
 {
-    public enum SimMode { GPUSpatialGrid, GPUTiled, GPUNaive, CPUSequential }
+    public enum SimMode { GPUSpatialGrid, GPUTiled, GPUNaive, CPUParallel, CPUSequential }
     public enum BehaviorMode { AirFlock, GroundHerd }
 
     [Header("References")]
@@ -23,6 +24,10 @@ public class BoidManager : MonoBehaviour
     public float cohesionWeight = 1.0f;
     public float maxSpeed = 8.5f;
 
+    [Header("Thread Scaling Settings")]
+    [Range(1, 32)] public int cpuThreadCount = 8;
+    public int gpuGroupSize = 256; // Supported: 32, 64, 128, 256, 512
+
     [Header("Desktop Interaction")]
     public bool interactOnHover = true;
     public float hoverStrength = -25f;
@@ -31,7 +36,8 @@ public class BoidManager : MonoBehaviour
 
     private GraphicsBuffer bufferA, bufferB, commandBuf;
     private GraphicsBuffer gridEntriesBuffer, cellStartBuffer, cellEndBuffer;
-    private int naiveKernel, tiledKernel, hashKernel, sortKernel, clearKernel, rangeKernel, spatialKernel;
+    private int naiveKernel, hashKernel, sortKernel, clearKernel, rangeKernel, spatialKernel;
+    private int tiledKernel32, tiledKernel64, tiledKernel128, tiledKernel256, tiledKernel512;
     private int paddedCount;
     private bool useAAsInput = true;
     private RenderParams renderParams;
@@ -58,43 +64,18 @@ public class BoidManager : MonoBehaviour
         BuildProceduralTerrain();
 
         naiveKernel = computeShader.FindKernel("CSNaive");
-        tiledKernel = computeShader.FindKernel("CSTiled");
+        tiledKernel32 = computeShader.FindKernel("CSTiled_32");
+        tiledKernel64 = computeShader.FindKernel("CSTiled_64");
+        tiledKernel128 = computeShader.FindKernel("CSTiled_128");
+        tiledKernel256 = computeShader.FindKernel("CSTiled");
+        tiledKernel512 = computeShader.FindKernel("CSTiled_512");
         hashKernel = computeShader.FindKernel("CSHashBoids");
         sortKernel = computeShader.FindKernel("CSBitonicSort");
         clearKernel = computeShader.FindKernel("CSClearCells");
         rangeKernel = computeShader.FindKernel("CSBuildCellRanges");
         spatialKernel = computeShader.FindKernel("CSSpatialGrid");
 
-        int boidStride = Marshal.SizeOf<Boid>();
-        bufferA = new GraphicsBuffer(GraphicsBuffer.Target.Structured, boidCount, boidStride);
-        bufferB = new GraphicsBuffer(GraphicsBuffer.Target.Structured, boidCount, boidStride);
-
-        paddedCount = Mathf.NextPowerOfTwo(boidCount);
-        gridEntriesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, paddedCount, sizeof(uint) * 2);
-        cellStartBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, TOTAL_CELLS, sizeof(uint));
-        cellEndBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, TOTAL_CELLS, sizeof(uint));
-
-        cpuBoids = new Boid[boidCount];
-        cpuBoidsNext = new Boid[boidCount];
-        for (int i = 0; i < boidCount; i++)
-        {
-            cpuBoids[i].position = Random.insideUnitSphere * (boundsRadius * 0.75f);
-            cpuBoids[i].velocity = Random.onUnitSphere * 4f;
-        }
-        bufferA.SetData(cpuBoids);
-        bufferB.SetData(cpuBoids);
-
-        commandBuf = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments, 1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
-        var args = new GraphicsBuffer.IndirectDrawIndexedArgs[1];
-        args[0].indexCountPerInstance = birdMesh.GetIndexCount(0);
-        args[0].instanceCount = (uint)boidCount;
-        commandBuf.SetData(args);
-
-        renderParams = new RenderParams(birdMaterial)
-        {
-            worldBounds = new Bounds(Vector3.zero, Vector3.one * (boundsRadius * 6f))
-        };
-
+        ReinitializeBoids(boidCount);
         UpdateTerrainVisibility();
     }
 
@@ -115,7 +96,6 @@ public class BoidManager : MonoBehaviour
 
         bool isGround = (behaviorMode == BehaviorMode.GroundHerd);
 
-        // 3D Ray through mouse cursor
         cursorDepth = Mathf.Clamp(cursorDepth + Input.mouseScrollDelta.y * 2.5f, 5f, 75f);
         Ray cursorRay = mainCam.ScreenPointToRay(Input.mousePosition);
         Vector3 groundHit = RaycastProceduralTerrain(cursorRay);
@@ -135,9 +115,13 @@ public class BoidManager : MonoBehaviour
         float dt = Mathf.Min(Time.deltaTime, 0.05f);
         GraphicsBuffer renderBuffer;
 
-        if (currentMode == SimMode.CPUSequential)
+        if (IsCpuMode(currentMode))
         {
-            StepCPU(dt, cursorRay, groundHit, targetStrength, isGround);
+            if (currentMode == SimMode.CPUParallel)
+                StepCPUParallel(dt, cursorRay, groundHit, targetStrength, isGround, cpuThreadCount);
+            else
+                StepCPUSequential(dt, cursorRay, groundHit, targetStrength, isGround);
+
             bufferA.SetData(cpuBoids);
             renderBuffer = bufferA;
         }
@@ -201,12 +185,19 @@ public class BoidManager : MonoBehaviour
                 computeShader.SetBuffer(spatialKernel, "_CellEnd", cellEndBuffer);
                 computeShader.Dispatch(spatialKernel, boidGroups, 1, 1);
             }
-            else
+            else if (currentMode == SimMode.GPUTiled)
             {
-                int kernel = (currentMode == SimMode.GPUTiled) ? tiledKernel : naiveKernel;
+                int kernel = GetTiledKernel(gpuGroupSize, out int effectiveGroupSize);
+                int tiledGroups = Mathf.CeilToInt(boidCount / (float)effectiveGroupSize);
                 computeShader.SetBuffer(kernel, "_BoidsIn", input);
                 computeShader.SetBuffer(kernel, "_BoidsOut", output);
-                computeShader.Dispatch(kernel, boidGroups, 1, 1);
+                computeShader.Dispatch(kernel, tiledGroups, 1, 1);
+            }
+            else
+            {
+                computeShader.SetBuffer(naiveKernel, "_BoidsIn", input);
+                computeShader.SetBuffer(naiveKernel, "_BoidsOut", output);
+                computeShader.Dispatch(naiveKernel, boidGroups, 1, 1);
             }
 
             renderBuffer = output;
@@ -218,6 +209,90 @@ public class BoidManager : MonoBehaviour
         Graphics.RenderMeshIndirect(renderParams, birdMesh, commandBuf);
     }
 
+    int GetTiledKernel(int requestedSize, out int effectiveSize)
+    {
+        switch (requestedSize)
+        {
+            case 32:  effectiveSize = 32;  return tiledKernel32;
+            case 64:  effectiveSize = 64;  return tiledKernel64;
+            case 128: effectiveSize = 128; return tiledKernel128;
+            case 512: effectiveSize = 512; return tiledKernel512;
+            default:  effectiveSize = 256; return tiledKernel256;
+        }
+    }
+
+    bool IsCpuMode(SimMode mode)
+    {
+        return mode == SimMode.CPUSequential || mode == SimMode.CPUParallel;
+    }
+
+    public void ReinitializeBoids(int newCount)
+    {
+        ReleaseBuffers();
+
+        boidCount = newCount;
+        int boidStride = Marshal.SizeOf<Boid>();
+        bufferA = new GraphicsBuffer(GraphicsBuffer.Target.Structured, boidCount, boidStride);
+        bufferB = new GraphicsBuffer(GraphicsBuffer.Target.Structured, boidCount, boidStride);
+
+        paddedCount = Mathf.NextPowerOfTwo(boidCount);
+        gridEntriesBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, paddedCount, sizeof(uint) * 2);
+        cellStartBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, TOTAL_CELLS, sizeof(uint));
+        cellEndBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, TOTAL_CELLS, sizeof(uint));
+
+        cpuBoids = new Boid[boidCount];
+        cpuBoidsNext = new Boid[boidCount];
+        bool isGround = (behaviorMode == BehaviorMode.GroundHerd);
+
+        for (int i = 0; i < boidCount; i++)
+        {
+            Vector3 pos = Random.insideUnitSphere * (boundsRadius * 0.75f);
+            if (isGround) pos.y = GetTerrainHeight(pos.x, pos.z) + 0.25f;
+            cpuBoids[i].position = pos;
+            cpuBoids[i].velocity = Random.onUnitSphere * 4f;
+        }
+
+        bufferA.SetData(cpuBoids);
+        bufferB.SetData(cpuBoids);
+        useAAsInput = true;
+
+        commandBuf = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments, 1, GraphicsBuffer.IndirectDrawIndexedArgs.size);
+        var args = new GraphicsBuffer.IndirectDrawIndexedArgs[1];
+        args[0].indexCountPerInstance = birdMesh.GetIndexCount(0);
+        args[0].instanceCount = (uint)boidCount;
+        commandBuf.SetData(args);
+
+        renderParams = new RenderParams(birdMaterial)
+        {
+            worldBounds = new Bounds(Vector3.zero, Vector3.one * (boundsRadius * 6f))
+        };
+    }
+
+    public void SetModes(SimMode simMode, BehaviorMode newBehavior)
+    {
+        SimMode prev = currentMode;
+        currentMode = simMode;
+        behaviorMode = newBehavior;
+        UpdateTerrainVisibility();
+
+        if (IsCpuMode(currentMode) && !IsCpuMode(prev))
+        {
+            GraphicsBuffer latest = useAAsInput ? bufferA : bufferB;
+            latest.GetData(cpuBoids);
+        }
+        else if (IsCpuMode(prev) && !IsCpuMode(currentMode))
+        {
+            bufferA.SetData(cpuBoids);
+            useAAsInput = true;
+        }
+    }
+
+    void CycleMode()
+    {
+        SimMode next = (SimMode)(((int)currentMode + 1) % 5);
+        SetModes(next, behaviorMode);
+    }
+
     void UpdateTerrainVisibility()
     {
         if (terrainObj != null)
@@ -226,13 +301,12 @@ public class BoidManager : MonoBehaviour
         }
     }
 
-    // Exact 1:1 match with GetTerrainHeight in Boids.compute
-    float GetTerrainHeight(float x, float z)
+    static float GetTerrainHeight(float x, float z)
     {
         return -8.0f + 2.5f * Mathf.Sin(0.12f * x) * Mathf.Cos(0.12f * z) + 1.2f * Mathf.Sin(0.25f * x + 0.18f * z);
     }
 
-    Vector3 GetTerrainNormal(float x, float z)
+    static Vector3 GetTerrainNormal(float x, float z)
     {
         float eps = 0.25f;
         float hL = GetTerrainHeight(x - eps, z);
@@ -317,123 +391,156 @@ public class BoidManager : MonoBehaviour
         mr.sharedMaterial = mat;
     }
 
-    void CycleMode()
-    {
-        SimMode prev = currentMode;
-        currentMode = (SimMode)(((int)currentMode + 1) % 4);
-
-        if (currentMode == SimMode.CPUSequential)
-        {
-            GraphicsBuffer latest = useAAsInput ? bufferA : bufferB;
-            latest.GetData(cpuBoids);
-        }
-        else if (prev == SimMode.CPUSequential)
-        {
-            bufferA.SetData(cpuBoids);
-            useAAsInput = true;
-        }
-    }
-
-    void StepCPU(float dt, Ray cursorRay, Vector3 groundHit, float targetStrength, bool isGround)
+    void StepCPUSequential(float dt, Ray cursorRay, Vector3 groundHit, float targetStrength, bool isGround)
     {
         float radSq = perceptionRadius * perceptionRadius;
         for (int i = 0; i < boidCount; i++)
         {
-            Boid self = cpuBoids[i];
-            Vector3 sep = Vector3.zero, ali = Vector3.zero, coh = Vector3.zero;
-            int neighbors = 0;
-
-            for (int j = 0; j < boidCount; j++)
-            {
-                if (i == j) continue;
-                Vector3 diff = self.position - cpuBoids[j].position;
-                float distSq = diff.sqrMagnitude;
-                if (distSq > 0.0001f && distSq < radSq)
-                {
-                    sep += diff / distSq;
-                    ali += cpuBoids[j].velocity;
-                    coh += cpuBoids[j].position;
-                    neighbors++;
-                }
-            }
-
-            Vector3 accel = Vector3.zero;
-            if (neighbors > 0)
-            {
-                ali = (ali / neighbors) - self.velocity;
-                coh = (coh / neighbors) - self.position;
-                accel += sep * separationWeight + ali * alignmentWeight + coh * cohesionWeight;
-            }
-
-            if (!isGround)
-            {
-                float distCenter = self.position.magnitude;
-                if (distCenter > boundsRadius)
-                    accel += (-self.position / distCenter) * (distCenter - boundsRadius) * 2.5f;
-
-                if (Mathf.Abs(targetStrength) > 0.01f)
-                {
-                    Vector3 toBoid = self.position - cursorRay.origin;
-                    float proj = Mathf.Max(0f, Vector3.Dot(toBoid, cursorRay.direction));
-                    Vector3 closestPoint = cursorRay.origin + cursorRay.direction * proj;
-                    Vector3 toRay = closestPoint - self.position;
-                    float distToRay = toRay.magnitude;
-                    if (distToRay > 0.1f && distToRay < 14.0f)
-                        accel += (toRay / distToRay) * targetStrength * (0.4f + 0.6f * (1f - distToRay / 14f));
-                }
-
-                self.velocity += accel * dt;
-                float speed = self.velocity.magnitude;
-                if (speed > maxSpeed) self.velocity = (self.velocity / speed) * maxSpeed;
-                else if (speed < 1.5f && speed > 0.001f) self.velocity = (self.velocity / speed) * 1.5f;
-                self.position += self.velocity * dt;
-            }
-            else
-            {
-                Vector3 normal = GetTerrainNormal(self.position.x, self.position.z);
-                float groundY = GetTerrainHeight(self.position.x, self.position.z) + 0.25f;
-                accel -= normal * Vector3.Dot(accel, normal);
-                accel += new Vector3(normal.x, 0f, normal.z) * 5.0f;
-
-                Vector2 xz = new Vector2(self.position.x, self.position.z);
-                if (xz.magnitude > boundsRadius)
-                {
-                    Vector2 inward = -xz.normalized * (xz.magnitude - boundsRadius) * 3.0f;
-                    accel.x += inward.x; accel.z += inward.y;
-                }
-
-                if (Mathf.Abs(targetStrength) > 0.01f)
-                {
-                    Vector3 toTarget = groundHit - self.position;
-                    toTarget.y = 0f;
-                    if (toTarget.magnitude > 0.1f && toTarget.magnitude < 14.0f)
-                        accel += toTarget.normalized * targetStrength * (0.4f + 0.6f * (1f - toTarget.magnitude / 14f));
-                }
-
-                bool airborne = self.position.y > groundY + 0.08f;
-                if (airborne) accel.y -= 32.0f;
-
-                self.velocity += accel * dt;
-                float speed = self.velocity.magnitude;
-                if (speed > maxSpeed * 0.85f && !airborne) self.velocity = (self.velocity / speed) * (maxSpeed * 0.85f);
-                else if (speed < 1.2f && speed > 0.001f) self.velocity = (self.velocity / speed) * 1.2f;
-                self.position += self.velocity * dt;
-
-                float newGroundY = GetTerrainHeight(self.position.x, self.position.z) + 0.25f;
-                if (self.position.y <= newGroundY)
-                {
-                    self.position.y = newGroundY;
-                    Vector3 n = GetTerrainNormal(self.position.x, self.position.z);
-                    self.velocity -= n * Vector3.Dot(self.velocity, n);
-                }
-            }
-
-            cpuBoidsNext[i] = self;
+            ComputeSingleBoidCPU(i, radSq, dt, cursorRay, groundHit, targetStrength, isGround);
         }
+        (cpuBoids, cpuBoidsNext) = (cpuBoidsNext, cpuBoids);
+    }
+
+    void StepCPUParallel(float dt, Ray cursorRay, Vector3 groundHit, float targetStrength, bool isGround, int threads)
+    {
+        float radSq = perceptionRadius * perceptionRadius;
+        var opts = new ParallelOptions { MaxDegreeOfParallelism = Mathf.Max(1, threads) };
+
+        Parallel.For(0, boidCount, opts, i =>
+        {
+            ComputeSingleBoidCPU(i, radSq, dt, cursorRay, groundHit, targetStrength, isGround);
+        });
 
         (cpuBoids, cpuBoidsNext) = (cpuBoidsNext, cpuBoids);
     }
 
+// Lock-free per-boid update (reads cpuBoids, writes cpuBoidsNext[i])
+    void ComputeSingleBoidCPU(int i, float radSq, float dt, Ray cursorRay, Vector3 groundHit, float targetStrength, bool isGround)
+    {
+        Boid self = cpuBoids[i];
+        Vector3 sep = Vector3.zero, ali = Vector3.zero, coh = Vector3.zero;
+        int neighbors = 0;
+        int n = boidCount;
+
+        for (int j = 0; j < n; j++)
+        {
+            if (i == j) continue;
+            Vector3 diff = self.position - cpuBoids[j].position;
+            float distSq = diff.sqrMagnitude;
+            if (distSq > 0.0001f && distSq < radSq)
+            {
+                sep += diff / distSq;
+                ali += cpuBoids[j].velocity;
+                coh += cpuBoids[j].position;
+                neighbors++;
+            }
+        }
+
+        Vector3 accel = Vector3.zero;
+        if (neighbors > 0)
+        {
+            float invNeighbors = 1f / neighbors;
+            ali = (ali * invNeighbors) - self.velocity;
+            coh = (coh * invNeighbors) - self.position;
+            accel += sep * separationWeight + ali * alignmentWeight + coh * cohesionWeight;
+        }
+
+        float boundsRadiusSq = boundsRadius * boundsRadius;
+        const float cursorRadius = 14.0f;
+        const float cursorRadiusSq = cursorRadius * cursorRadius;
+        const float invCursorRadius = 1.0f / cursorRadius;
+
+        if (!isGround)
+        {
+            float distCenterSq = self.position.sqrMagnitude;
+            if (distCenterSq > boundsRadiusSq)
+            {
+                float distCenter = Mathf.Sqrt(distCenterSq);
+                accel += (-self.position / distCenter) * (distCenter - boundsRadius) * 2.5f;
+            }
+
+            if (Mathf.Abs(targetStrength) > 0.01f)
+            {
+                Vector3 toBoid = self.position - cursorRay.origin;
+                float proj = Mathf.Max(0f, Vector3.Dot(toBoid, cursorRay.direction));
+                Vector3 closestPoint = cursorRay.origin + cursorRay.direction * proj;
+                Vector3 toRay = closestPoint - self.position;
+                float distToRaySq = toRay.sqrMagnitude;
+                if (distToRaySq > 0.01f && distToRaySq < cursorRadiusSq)
+                {
+                    float distToRay = Mathf.Sqrt(distToRaySq);
+                    accel += (toRay / distToRay) * targetStrength * (0.4f + 0.6f * (1f - distToRay * invCursorRadius));
+                }
+            }
+
+            self.velocity += accel * dt;
+            float speedSq = self.velocity.sqrMagnitude;
+            if (speedSq > maxSpeed * maxSpeed)
+            {
+                self.velocity *= maxSpeed / Mathf.Sqrt(speedSq);
+            }
+            else if (speedSq < 2.25f && speedSq > 0.000001f) // 1.5^2 = 2.25
+            {
+                self.velocity *= 1.5f / Mathf.Sqrt(speedSq);
+            }
+            self.position += self.velocity * dt;
+        }
+        else
+        {
+            Vector3 normal = GetTerrainNormal(self.position.x, self.position.z);
+            float groundY = GetTerrainHeight(self.position.x, self.position.z) + 0.25f;
+            accel -= normal * Vector3.Dot(accel, normal);
+            accel += new Vector3(normal.x, 0f, normal.z) * 5.0f;
+
+            float xzDistSq = self.position.x * self.position.x + self.position.z * self.position.z;
+            if (xzDistSq > boundsRadiusSq)
+            {
+                float xzDist = Mathf.Sqrt(xzDistSq);
+                float push = -(xzDist - boundsRadius) * 3.0f / xzDist;
+                accel.x += self.position.x * push;
+                accel.z += self.position.z * push;
+            }
+
+            if (Mathf.Abs(targetStrength) > 0.01f)
+            {
+                Vector3 toTarget = groundHit - self.position;
+                toTarget.y = 0f;
+                float distToTargetSq = toTarget.sqrMagnitude;
+                if (distToTargetSq > 0.01f && distToTargetSq < cursorRadiusSq)
+                {
+                    float distToTarget = Mathf.Sqrt(distToTargetSq);
+                    accel += (toTarget / distToTarget) * targetStrength * (0.4f + 0.6f * (1f - distToTarget * invCursorRadius));
+                }
+            }
+
+            bool airborne = self.position.y > groundY + 0.08f;
+            if (airborne) accel.y -= 32.0f;
+
+            self.velocity += accel * dt;
+            float speedSq = self.velocity.sqrMagnitude;
+            float groundMaxSpeed = maxSpeed * 0.85f;
+            if (!airborne && speedSq > groundMaxSpeed * groundMaxSpeed)
+            {
+                self.velocity *= groundMaxSpeed / Mathf.Sqrt(speedSq);
+            }
+            else if (speedSq < 1.44f && speedSq > 0.000001f) // 1.2^2 = 1.44
+            {
+                self.velocity *= 1.2f / Mathf.Sqrt(speedSq);
+            }
+            self.position += self.velocity * dt;
+
+            float newGroundY = GetTerrainHeight(self.position.x, self.position.z) + 0.25f;
+            if (self.position.y <= newGroundY)
+            {
+                self.position.y = newGroundY;
+                Vector3 nrm = GetTerrainNormal(self.position.x, self.position.z);
+                self.velocity -= nrm * Vector3.Dot(self.velocity, nrm);
+            }
+        }
+
+        cpuBoidsNext[i] = self;
+    }
+    
     Mesh CreateProceduralBirdMesh()
     {
         Mesh mesh = new Mesh { name = "ProceduralBird" };
@@ -461,15 +568,17 @@ public class BoidManager : MonoBehaviour
     {
         float ms = smoothedDeltaTime * 1000f;
         float fps = 1f / Mathf.Max(smoothedDeltaTime, 0.0001f);
-        GUI.Box(new Rect(12, 12, 355, 140),
-            $"Compute [Tab]: {currentMode}\n" +
+        string threadInfo = currentMode == SimMode.CPUParallel ? $" ({cpuThreadCount}T)" :
+                            currentMode == SimMode.GPUTiled ? $" (Grp {gpuGroupSize})" : "";
+        GUI.Box(new Rect(12, 12, 375, 140),
+            $"Compute [Tab]: {currentMode}{threadInfo}\n" +
             $"Behavior [G]:  {behaviorMode}\n" +
             $"Boids: {boidCount} | FPS: {fps:F1} ({ms:F2} ms)\n\n" +
             "Hover: Part / Sheepdog | L-Click: Gather / Feed\n" +
             "Shift+L-Click: Scatter | R-Click + WASD: Fly");
     }
 
-    void OnDestroy()
+    void ReleaseBuffers()
     {
         bufferA?.Release();
         bufferB?.Release();
@@ -477,5 +586,10 @@ public class BoidManager : MonoBehaviour
         gridEntriesBuffer?.Release();
         cellStartBuffer?.Release();
         cellEndBuffer?.Release();
+    }
+
+    void OnDestroy()
+    {
+        ReleaseBuffers();
     }
 }
