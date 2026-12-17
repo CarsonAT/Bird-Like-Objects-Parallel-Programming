@@ -11,6 +11,7 @@ public class BoidManager : MonoBehaviour
     public ComputeShader computeShader;
     public Mesh birdMesh;
     public Material birdMaterial;
+    public Material terrainMaterial; // Assign a URP Lit / Standard material in Inspector so Unity won't strip it
     public Transform cursorVisual;
 
     [Header("Flock Settings")]
@@ -26,7 +27,7 @@ public class BoidManager : MonoBehaviour
 
     [Header("Thread Scaling Settings")]
     [Range(1, 32)] public int cpuThreadCount = 8;
-    public int gpuGroupSize = 256; // Supported: 32, 64, 128, 256, 512
+    public int gpuGroupSize = 128; // Supported: 32, 64, 128, 256, 512
 
     [Header("Desktop Interaction")]
     public bool interactOnHover = true;
@@ -34,21 +35,35 @@ public class BoidManager : MonoBehaviour
     public float attractStrength = 48f;
     public float repelStrength = -68f;
 
+    private static readonly int[] BoidPresets = { 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072 };
+    private static readonly int[] CpuThreadPresets = { 1, 2, 4, 8, 16 };
+    private static readonly int[] GpuGroupPresets = { 32, 64, 128, 256, 512 };
+
+    private const int InteractiveMaxCpuSeq = 4096;
+    private const int InteractiveMaxCpuPar = 8192;
+    private const int TOTAL_CELLS = 32 * 32 * 32;
+
     private GraphicsBuffer bufferA, bufferB, commandBuf;
     private GraphicsBuffer gridEntriesBuffer, cellStartBuffer, cellEndBuffer;
     private int naiveKernel, hashKernel, sortKernel, clearKernel, rangeKernel, spatialKernel;
     private int tiledKernel32, tiledKernel64, tiledKernel128, tiledKernel256, tiledKernel512;
     private int paddedCount;
     private bool useAAsInput = true;
+    private bool gpuSupported;
     private RenderParams renderParams;
 
     private Boid[] cpuBoids, cpuBoidsNext;
     private float cursorDepth = 25f;
     private Camera mainCam;
-    private float smoothedDeltaTime;
+    private float smoothedDeltaTime = 0.016f;
     private GameObject terrainObj;
+    private BoidBenchmarkRunner benchmarkRunner;
 
-    private const int TOTAL_CELLS = 32 * 32 * 32;
+    private bool showHud = true;
+    private Rect hudRect = new Rect(12, 12, 340, 290);
+    private float uiScale = 1f;
+    private string noticeText = "";
+    private float noticeTimer = 0f;
 
     [StructLayout(LayoutKind.Sequential)]
     struct Boid
@@ -60,20 +75,33 @@ public class BoidManager : MonoBehaviour
     void Start()
     {
         mainCam = Camera.main;
+        benchmarkRunner = GetComponent<BoidBenchmarkRunner>();
+        cpuThreadCount = Mathf.Clamp(cpuThreadCount, 1, Mathf.Max(1, SystemInfo.processorCount));
+
         if (birdMesh == null) birdMesh = CreateProceduralBirdMesh();
         BuildProceduralTerrain();
 
-        naiveKernel = computeShader.FindKernel("CSNaive");
-        tiledKernel32 = computeShader.FindKernel("CSTiled_32");
-        tiledKernel64 = computeShader.FindKernel("CSTiled_64");
-        tiledKernel128 = computeShader.FindKernel("CSTiled_128");
-        tiledKernel256 = computeShader.FindKernel("CSTiled");
-        tiledKernel512 = computeShader.FindKernel("CSTiled_512");
-        hashKernel = computeShader.FindKernel("CSHashBoids");
-        sortKernel = computeShader.FindKernel("CSBitonicSort");
-        clearKernel = computeShader.FindKernel("CSClearCells");
-        rangeKernel = computeShader.FindKernel("CSBuildCellRanges");
-        spatialKernel = computeShader.FindKernel("CSSpatialGrid");
+        gpuSupported = SystemInfo.supportsComputeShaders && computeShader != null;
+        if (gpuSupported)
+        {
+            naiveKernel = computeShader.FindKernel("CSNaive");
+            tiledKernel32 = computeShader.FindKernel("CSTiled_32");
+            tiledKernel64 = computeShader.FindKernel("CSTiled_64");
+            tiledKernel128 = computeShader.FindKernel("CSTiled_128");
+            tiledKernel256 = computeShader.FindKernel("CSTiled");
+            tiledKernel512 = computeShader.FindKernel("CSTiled_512");
+            hashKernel = computeShader.FindKernel("CSHashBoids");
+            sortKernel = computeShader.FindKernel("CSBitonicSort");
+            clearKernel = computeShader.FindKernel("CSClearCells");
+            rangeKernel = computeShader.FindKernel("CSBuildCellRanges");
+            spatialKernel = computeShader.FindKernel("CSSpatialGrid");
+        }
+        else
+        {
+            currentMode = SimMode.CPUParallel;
+            boidCount = Mathf.Min(boidCount, InteractiveMaxCpuPar);
+            ShowNotice("Compute shaders unsupported; using CPUParallel.");
+        }
 
         ReinitializeBoids(boidCount);
         UpdateTerrainVisibility();
@@ -82,26 +110,62 @@ public class BoidManager : MonoBehaviour
     void Update()
     {
         smoothedDeltaTime += (Time.unscaledDeltaTime - smoothedDeltaTime) * 0.1f;
+        if (noticeTimer > 0f) noticeTimer -= Time.unscaledDeltaTime;
 
-        if (Input.GetKeyDown(KeyCode.Tab))
+        bool benchmarkRunning = benchmarkRunner != null && benchmarkRunner.IsRunning;
+
+        if (Input.GetKeyDown(KeyCode.Escape))
         {
-            CycleMode();
+            if (benchmarkRunning)
+            {
+                benchmarkRunner.CancelBenchmark();
+                ShowNotice("Benchmark cancelled.");
+            }
+            else
+            {
+                QuitApplication();
+            }
         }
 
-        if (Input.GetKeyDown(KeyCode.G))
+        if (Input.GetKeyDown(KeyCode.H))
         {
-            behaviorMode = (behaviorMode == BehaviorMode.AirFlock) ? BehaviorMode.GroundHerd : BehaviorMode.AirFlock;
-            UpdateTerrainVisibility();
+            showHud = !showHud;
+        }
+
+        if (!benchmarkRunning)
+        {
+            if (Input.GetKeyDown(KeyCode.Tab)) CycleModeInteractive();
+
+            if (Input.GetKeyDown(KeyCode.G)) ToggleBehaviorMode();
+
+            if (Input.GetKeyDown(KeyCode.R))
+            {
+                ReinitializeBoids(boidCount);
+                ShowNotice("Respawned boids.");
+            }
+
+            if (Input.GetKeyDown(KeyCode.RightBracket) || Input.GetKeyDown(KeyCode.Equals))
+                StepBoidCount(+1);
+            else if (Input.GetKeyDown(KeyCode.LeftBracket) || Input.GetKeyDown(KeyCode.Minus))
+                StepBoidCount(-1);
         }
 
         bool isGround = (behaviorMode == BehaviorMode.GroundHerd);
 
-        cursorDepth = Mathf.Clamp(cursorDepth + Input.mouseScrollDelta.y * 2.5f, 5f, 75f);
+        uiScale = Mathf.Clamp(Screen.height / 1080f, 0.85f, 1.5f);
+        Vector2 guiMouse = new Vector2(Input.mousePosition.x / uiScale, (Screen.height - Input.mousePosition.y) / uiScale);
+        bool pointerOverHud = showHud && hudRect.Contains(guiMouse);
+
+        if (!pointerOverHud)
+        {
+            cursorDepth = Mathf.Clamp(cursorDepth + Input.mouseScrollDelta.y * 2.5f, 5f, 75f);
+        }
+
         Ray cursorRay = mainCam.ScreenPointToRay(Input.mousePosition);
         Vector3 groundHit = RaycastProceduralTerrain(cursorRay);
 
-        float targetStrength = interactOnHover ? hoverStrength : 0f;
-        if (Input.GetMouseButton(0))
+        float targetStrength = (!pointerOverHud && interactOnHover) ? hoverStrength : 0f;
+        if (!pointerOverHud && Input.GetMouseButton(0))
         {
             targetStrength = Input.GetKey(KeyCode.LeftShift) ? repelStrength : attractStrength;
         }
@@ -109,13 +173,13 @@ public class BoidManager : MonoBehaviour
         if (cursorVisual != null)
         {
             cursorVisual.position = isGround ? (groundHit + Vector3.up * 0.4f) : cursorRay.GetPoint(cursorDepth);
-            cursorVisual.gameObject.SetActive(isGround || Input.GetMouseButton(0));
+            cursorVisual.gameObject.SetActive(!pointerOverHud && (isGround || Input.GetMouseButton(0)));
         }
 
         float dt = Mathf.Min(Time.deltaTime, 0.05f);
         GraphicsBuffer renderBuffer;
 
-        if (IsCpuMode(currentMode))
+        if (IsCpuMode(currentMode) || !gpuSupported)
         {
             if (currentMode == SimMode.CPUParallel)
                 StepCPUParallel(dt, cursorRay, groundHit, targetStrength, isGround, cpuThreadCount);
@@ -226,11 +290,77 @@ public class BoidManager : MonoBehaviour
         return mode == SimMode.CPUSequential || mode == SimMode.CPUParallel;
     }
 
+    void ShowNotice(string msg, float seconds = 3.0f)
+    {
+        noticeText = msg;
+        noticeTimer = seconds;
+    }
+
+    int GetSafeMaxBoidsForMode(SimMode mode)
+    {
+        if (mode == SimMode.CPUSequential) return InteractiveMaxCpuSeq;
+        if (mode == SimMode.CPUParallel) return InteractiveMaxCpuPar;
+        return BoidPresets[BoidPresets.Length - 1];
+    }
+
+    void SwitchModeInteractive(SimMode next)
+    {
+        if (!gpuSupported && !IsCpuMode(next))
+        {
+            ShowNotice("GPU compute shaders unavailable on this device.");
+            return;
+        }
+
+        int safeMax = GetSafeMaxBoidsForMode(next);
+        if (boidCount > safeMax)
+        {
+            ReinitializeBoids(safeMax);
+            ShowNotice($"Capped to {safeMax:N0} boids for {next} to prevent freeze.");
+        }
+        SetModes(next, behaviorMode);
+    }
+
+    void CycleModeInteractive()
+    {
+        SimMode next = (SimMode)(((int)currentMode + 1) % 5);
+        if (!gpuSupported)
+        {
+            next = (currentMode == SimMode.CPUParallel) ? SimMode.CPUSequential : SimMode.CPUParallel;
+        }
+        SwitchModeInteractive(next);
+    }
+
+    void ToggleBehaviorMode()
+    {
+        behaviorMode = (behaviorMode == BehaviorMode.AirFlock) ? BehaviorMode.GroundHerd : BehaviorMode.AirFlock;
+        UpdateTerrainVisibility();
+    }
+
+    void StepBoidCount(int delta)
+    {
+        int idx = 0;
+        for (int i = 0; i < BoidPresets.Length; i++)
+        {
+            if (BoidPresets[i] <= boidCount) idx = i;
+        }
+        int nextIdx = Mathf.Clamp(idx + delta, 0, BoidPresets.Length - 1);
+        int requested = BoidPresets[nextIdx];
+        int safeMax = GetSafeMaxBoidsForMode(currentMode);
+
+        if (requested > safeMax)
+        {
+            ShowNotice($"Max interactive count for {currentMode} is {safeMax:N0}.");
+            return;
+        }
+
+        if (requested != boidCount) ReinitializeBoids(requested);
+    }
+
     public void ReinitializeBoids(int newCount)
     {
         ReleaseBuffers();
 
-        boidCount = newCount;
+        boidCount = Mathf.Max(64, newCount);
         int boidStride = Marshal.SizeOf<Boid>();
         bufferA = new GraphicsBuffer(GraphicsBuffer.Target.Structured, boidCount, boidStride);
         bufferB = new GraphicsBuffer(GraphicsBuffer.Target.Structured, boidCount, boidStride);
@@ -285,12 +415,6 @@ public class BoidManager : MonoBehaviour
             bufferA.SetData(cpuBoids);
             useAAsInput = true;
         }
-    }
-
-    void CycleMode()
-    {
-        SimMode next = (SimMode)(((int)currentMode + 1) % 5);
-        SetModes(next, behaviorMode);
     }
 
     void UpdateTerrainVisibility()
@@ -384,11 +508,18 @@ public class BoidManager : MonoBehaviour
         m.RecalculateNormals();
         mf.sharedMesh = m;
 
-        Shader s = Shader.Find("Universal Render Pipeline/Lit");
-        if (s == null) s = Shader.Find("Standard");
-        Material mat = new Material(s);
-        mat.color = new Color(0.18f, 0.25f, 0.20f);
-        mr.sharedMaterial = mat;
+        if (terrainMaterial != null)
+        {
+            mr.sharedMaterial = terrainMaterial;
+        }
+        else
+        {
+            Shader s = Shader.Find("Universal Render Pipeline/Lit")
+                    ?? Shader.Find("Standard")
+                    ?? Shader.Find("Sprites/Default");
+            Material mat = new Material(s) { color = new Color(0.18f, 0.25f, 0.20f) };
+            mr.sharedMaterial = mat;
+        }
     }
 
     void StepCPUSequential(float dt, Ray cursorRay, Vector3 groundHit, float targetStrength, bool isGround)
@@ -414,7 +545,6 @@ public class BoidManager : MonoBehaviour
         (cpuBoids, cpuBoidsNext) = (cpuBoidsNext, cpuBoids);
     }
 
-// Lock-free per-boid update (reads cpuBoids, writes cpuBoidsNext[i])
     void ComputeSingleBoidCPU(int i, float radSq, float dt, Ray cursorRay, Vector3 groundHit, float targetStrength, bool isGround)
     {
         Boid self = cpuBoids[i];
@@ -479,7 +609,7 @@ public class BoidManager : MonoBehaviour
             {
                 self.velocity *= maxSpeed / Mathf.Sqrt(speedSq);
             }
-            else if (speedSq < 2.25f && speedSq > 0.000001f) // 1.5^2 = 2.25
+            else if (speedSq < 2.25f && speedSq > 0.000001f)
             {
                 self.velocity *= 1.5f / Mathf.Sqrt(speedSq);
             }
@@ -523,7 +653,7 @@ public class BoidManager : MonoBehaviour
             {
                 self.velocity *= groundMaxSpeed / Mathf.Sqrt(speedSq);
             }
-            else if (speedSq < 1.44f && speedSq > 0.000001f) // 1.2^2 = 1.44
+            else if (speedSq < 1.44f && speedSq > 0.000001f)
             {
                 self.velocity *= 1.2f / Mathf.Sqrt(speedSq);
             }
@@ -540,7 +670,7 @@ public class BoidManager : MonoBehaviour
 
         cpuBoidsNext[i] = self;
     }
-    
+
     Mesh CreateProceduralBirdMesh()
     {
         Mesh mesh = new Mesh { name = "ProceduralBird" };
@@ -566,16 +696,116 @@ public class BoidManager : MonoBehaviour
 
     void OnGUI()
     {
+        if (!showHud) return;
+
+        Matrix4x4 prevMatrix = GUI.matrix;
+        GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(uiScale, uiScale, 1f));
+
         float ms = smoothedDeltaTime * 1000f;
         float fps = 1f / Mathf.Max(smoothedDeltaTime, 0.0001f);
+        bool benchmarkRunning = benchmarkRunner != null && benchmarkRunner.IsRunning;
+
         string threadInfo = currentMode == SimMode.CPUParallel ? $" ({cpuThreadCount}T)" :
                             currentMode == SimMode.GPUTiled ? $" (Grp {gpuGroupSize})" : "";
-        GUI.Box(new Rect(12, 12, 375, 140),
-            $"Compute [Tab]: {currentMode}{threadInfo}\n" +
-            $"Behavior [G]:  {behaviorMode}\n" +
-            $"Boids: {boidCount} | FPS: {fps:F1} ({ms:F2} ms)\n\n" +
-            "Hover: Part / Sheepdog | L-Click: Gather / Feed\n" +
-            "Shift+L-Click: Scatter | R-Click + WASD: Fly");
+
+        float panelHeight = 250f;
+        if (currentMode == SimMode.CPUParallel || currentMode == SimMode.GPUTiled) panelHeight += 30f;
+        if (benchmarkRunner != null) panelHeight += 52f;
+        if (noticeTimer > 0f) panelHeight += 22f;
+
+        hudRect = new Rect(12, 12, 355, panelHeight);
+        GUI.Box(hudRect, "");
+
+        GUILayout.BeginArea(new Rect(hudRect.x + 10, hudRect.y + 8, hudRect.width - 20, hudRect.height - 16));
+
+        GUILayout.Label($"<b>Boids Parallel Sim</b>   |   <b>{fps:F1} FPS</b> ({ms:F2} ms)");
+        GUILayout.Label($"Mode: <b>{currentMode}{threadInfo}</b>   |   <b>{behaviorMode}</b>");
+
+        GUI.enabled = !benchmarkRunning;
+
+        // Compute Mode & Behavior buttons
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Next Mode [Tab]")) CycleModeInteractive();
+        if (GUILayout.Button("Air / Ground [G]")) ToggleBehaviorMode();
+        GUILayout.EndHorizontal();
+
+        // Boid count controls
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"Boids: {boidCount:N0}", GUILayout.Width(115));
+        if (GUILayout.Button("- [/2]", GUILayout.Width(60))) StepBoidCount(-1);
+        if (GUILayout.Button("+ [x2]", GUILayout.Width(60))) StepBoidCount(+1);
+        if (GUILayout.Button("Respawn [R]")) ReinitializeBoids(boidCount);
+        GUILayout.EndHorizontal();
+
+        // Context-specific scaling buttons
+        if (currentMode == SimMode.CPUParallel)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Threads:", GUILayout.Width(60));
+            foreach (int p in CpuThreadPresets)
+            {
+                string lbl = (cpuThreadCount == p) ? $"[{p}]" : $"{p}";
+                if (GUILayout.Button(lbl)) cpuThreadCount = p;
+            }
+            GUILayout.EndHorizontal();
+        }
+        else if (currentMode == SimMode.GPUTiled)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Group:", GUILayout.Width(50));
+            foreach (int g in GpuGroupPresets)
+            {
+                string lbl = (gpuGroupSize == g) ? $"[{g}]" : $"{g}";
+                if (GUILayout.Button(lbl)) gpuGroupSize = g;
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        // Toggles + Quit
+        GUILayout.BeginHorizontal();
+        interactOnHover = GUILayout.Toggle(interactOnHover, "Hover Interact");
+        if (GUILayout.Button("Hide [H]", GUILayout.Width(70))) showHud = false;
+        if (GUILayout.Button("Quit [Esc]", GUILayout.Width(75))) QuitApplication();
+        GUILayout.EndHorizontal();
+
+        GUI.enabled = true;
+
+        // Benchmark section (unified so it never overlaps)
+        if (benchmarkRunner != null)
+        {
+            GUILayout.Space(4);
+            GUILayout.BeginHorizontal();
+            if (!benchmarkRunning)
+            {
+                if (GUILayout.Button("Run Full Benchmark [B]")) benchmarkRunner.StartBenchmark();
+            }
+            else
+            {
+                if (GUILayout.Button("Cancel Benchmark [Esc]")) benchmarkRunner.CancelBenchmark();
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.Label(benchmarkRunner.StatusText);
+        }
+
+        if (noticeTimer > 0f)
+        {
+            GUILayout.Label($"<i>{noticeText}</i>");
+        }
+
+        GUILayout.Space(4);
+        GUILayout.Label("<size=11>L-Click: Attract | Shift+L-Click: Scatter | R-Click+WASD: Fly</size>");
+
+        GUILayout.EndArea();
+        GUI.matrix = prevMatrix;
+    }
+
+    void QuitApplication()
+    {
+#if UNITY_EDITOR
+        UnityEditor.EditorApplication.isPlaying = false;
+#else
+        Application.Quit();
+#endif
     }
 
     void ReleaseBuffers()

@@ -26,8 +26,12 @@ public class BoidBenchmarkRunner : MonoBehaviour
     public int sampleFrames = 50;
     public int cpuSampleFrames = 15;
 
+    public bool IsRunning => isRunning;
+    public string StatusText => statusText;
+
     private BoidManager manager;
     private bool isRunning;
+    private bool cancelRequested;
     private string statusText = "Press [B] to run full benchmark";
     private string lastSavedPath = "";
 
@@ -40,7 +44,44 @@ public class BoidBenchmarkRunner : MonoBehaviour
     {
         if (Input.GetKeyDown(KeyCode.B) && !isRunning)
         {
+            StartBenchmark();
+        }
+    }
+
+    public void StartBenchmark()
+    {
+        if (!isRunning)
+        {
+            cancelRequested = false;
             StartCoroutine(RunFullBenchmark());
+        }
+    }
+
+    public void CancelBenchmark()
+    {
+        if (isRunning)
+        {
+            cancelRequested = true;
+            statusText = "Cancelling benchmark...";
+        }
+    }
+
+    string ResolveBenchmarkFolder()
+    {
+        string preferred = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "Benchmarks");
+        try
+        {
+            Directory.CreateDirectory(preferred);
+            string probe = Path.Combine(preferred, ".write_test");
+            File.WriteAllText(probe, "");
+            File.Delete(probe);
+            return preferred;
+        }
+        catch
+        {
+            string fallback = Path.Combine(Application.persistentDataPath, "Benchmarks");
+            Directory.CreateDirectory(fallback);
+            return fallback;
         }
     }
 
@@ -48,7 +89,6 @@ public class BoidBenchmarkRunner : MonoBehaviour
     {
         isRunning = true;
 
-        // Save original state
         int origVSync = QualitySettings.vSyncCount;
         int origTargetFps = Application.targetFrameRate;
         bool origHover = manager.interactOnHover;
@@ -62,8 +102,7 @@ public class BoidBenchmarkRunner : MonoBehaviour
         Application.targetFrameRate = -1;
         manager.interactOnHover = false;
 
-        string folder = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "Benchmarks");
-        Directory.CreateDirectory(folder);
+        string folder = ResolveBenchmarkFolder();
         string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         lastSavedPath = Path.Combine(folder, $"boid_benchmarks_{timestamp}.csv");
 
@@ -75,9 +114,7 @@ public class BoidBenchmarkRunner : MonoBehaviour
         {
             writer.WriteLine("SweepType,BoidCount,ComputeMode,BehaviorMode,Threads,AvgMs,MinMs,MaxMs,P95Ms,AvgFPS,GPU,CPU");
 
-            // =================================================================
-            // SWEEP 1: DATASET SIZE SCALING (N = 1024 .. 131072)
-            // =================================================================
+            // SWEEP 1: DATASET SIZE SCALING
             manager.gpuGroupSize = 256;
             manager.cpuThreadCount = 16;
 
@@ -92,13 +129,16 @@ public class BoidBenchmarkRunner : MonoBehaviour
 
             foreach (var behavior in behaviors)
             {
+                if (cancelRequested) break;
                 foreach (int count in testCounts)
                 {
+                    if (cancelRequested) break;
                     manager.behaviorMode = behavior;
                     manager.ReinitializeBoids(count);
 
                     foreach (var mode in modes)
                     {
+                        if (cancelRequested) break;
                         if (mode == BoidManager.SimMode.CPUSequential && count > maxCpuSeqCount) continue;
                         if (mode == BoidManager.SimMode.CPUParallel && count > maxCpuParallelCount) continue;
 
@@ -116,42 +156,40 @@ public class BoidBenchmarkRunner : MonoBehaviour
                 }
             }
 
-            // =================================================================
-            // SWEEP 2: CPU STRONG SCALING (Varying Threads p = 1, 2, 4, 8, 16)
-            // =================================================================
+            // SWEEP 2: CPU STRONG SCALING
             foreach (var behavior in behaviors)
             {
+                if (cancelRequested) break;
                 manager.behaviorMode = behavior;
                 manager.ReinitializeBoids(cpuThreadSweepBoidCount);
 
-                // Baseline T_seq
                 manager.SetModes(BoidManager.SimMode.CPUSequential, behavior);
-                statusText = $"[2/3 CPU Threads] {behavior} | CPUSequential (1T) | N={cpuThreadSweepBoidCount}";
+                statusText = $"[2/3 CPU] {behavior} | CPUSequential (1T) | N={cpuThreadSweepBoidCount}";
                 yield return StartCoroutine(MeasureAndWrite(writer, "CPUThreads", cpuThreadSweepBoidCount, BoidManager.SimMode.CPUSequential, behavior, 1, 5, cpuSampleFrames, gpuName, cpuName));
 
-                // Parallel sweep
                 foreach (int p in cpuThreadCounts)
                 {
+                    if (cancelRequested) break;
                     manager.cpuThreadCount = p;
                     manager.SetModes(BoidManager.SimMode.CPUParallel, behavior);
-                    statusText = $"[2/3 CPU Threads] {behavior} | CPUParallel ({p}T) | N={cpuThreadSweepBoidCount}";
+                    statusText = $"[2/3 CPU] {behavior} | CPUParallel ({p}T) | N={cpuThreadSweepBoidCount}";
                     yield return StartCoroutine(MeasureAndWrite(writer, "CPUThreads", cpuThreadSweepBoidCount, BoidManager.SimMode.CPUParallel, behavior, p, 5, cpuSampleFrames, gpuName, cpuName));
                 }
             }
 
-            // =================================================================
-            // SWEEP 3: GPU WORKGROUP SIZE SCALING (32, 64, 128, 256, 512)
-            // =================================================================
+            // SWEEP 3: GPU WORKGROUP SIZE SCALING
             foreach (var behavior in behaviors)
             {
+                if (cancelRequested) break;
                 manager.behaviorMode = behavior;
                 manager.ReinitializeBoids(gpuGroupSweepBoidCount);
 
                 foreach (int grp in gpuGroupSizes)
                 {
+                    if (cancelRequested) break;
                     manager.gpuGroupSize = grp;
                     manager.SetModes(BoidManager.SimMode.GPUTiled, behavior);
-                    statusText = $"[3/3 GPU Group] {behavior} | GPUTiled (Grp {grp}) | N={gpuGroupSweepBoidCount}";
+                    statusText = $"[3/3 GPU] {behavior} | GPUTiled (Grp {grp}) | N={gpuGroupSweepBoidCount}";
                     yield return StartCoroutine(MeasureAndWrite(writer, "GPUGroupSize", gpuGroupSweepBoidCount, BoidManager.SimMode.GPUTiled, behavior, grp, 15, 35, gpuName, cpuName));
                 }
             }
@@ -167,19 +205,32 @@ public class BoidBenchmarkRunner : MonoBehaviour
         manager.ReinitializeBoids(origCount);
         manager.SetModes(origSim, origBehavior);
 
-        statusText = $"Done! Saved to Benchmarks/{Path.GetFileName(lastSavedPath)}";
-        Debug.Log($"[BoidBenchmark] Exported CSV: {lastSavedPath}");
+        if (cancelRequested)
+        {
+            statusText = "Cancelled (partial CSV saved).";
+        }
+        else
+        {
+            statusText = $"Saved: {Path.GetFileName(lastSavedPath)}";
+            Debug.Log($"[BoidBenchmark] Exported CSV: {lastSavedPath}");
+        }
+
         isRunning = false;
+        cancelRequested = false;
     }
 
     IEnumerator MeasureAndWrite(StreamWriter writer, string sweepType, int count, BoidManager.SimMode mode, BoidManager.BehaviorMode behavior, int threads, int warm, int samples, string gpuName, string cpuName)
     {
         for (int w = 0; w < warm; w++)
+        {
+            if (cancelRequested) yield break;
             yield return null;
+        }
 
         List<float> frameTimesMs = new List<float>(samples);
         for (int s = 0; s < samples; s++)
         {
+            if (cancelRequested) yield break;
             yield return null;
             frameTimesMs.Add(Time.unscaledDeltaTime * 1000f);
         }
@@ -198,10 +249,6 @@ public class BoidBenchmarkRunner : MonoBehaviour
             CultureInfo.InvariantCulture,
             "{0},{1},{2},{3},{4},{5:F3},{6:F3},{7:F3},{8:F3},{9:F1},{10},{11}",
             sweepType, count, mode, behavior, threads, avgMs, minMs, maxMs, p95Ms, avgFps, gpuName, cpuName));
-    }
-
-    void OnGUI()
-    {
-        GUI.Box(new Rect(12, 160, 460, 48), statusText);
+        writer.Flush();
     }
 }

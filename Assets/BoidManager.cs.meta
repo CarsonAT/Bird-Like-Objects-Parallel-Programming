@@ -1,2 +1,16 @@
 fileFormatVersion: 2
 guid: 009ca1f7e0b2c6645b36ee8847299ada
+MonoImporter:
+  externalObjects: {}
+  serializedVersion: 2
+  defaultReferences:
+  - computeShader: {instanceID: 0}
+  - birdMesh: {instanceID: 0}
+  - birdMaterial: {instanceID: 0}
+  - terrainMaterial: {fileID: 2100000, guid: ea8919d072ecb5a42bd4a8b67d758ca1, type: 2}
+  - cursorVisual: {instanceID: 0}
+  executionOrder: 0
+  icon: {instanceID: 0}
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
